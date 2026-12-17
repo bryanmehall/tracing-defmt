@@ -1,6 +1,7 @@
 use proc_macro::TokenStream;
 use quote::quote;
 use syn::{
+    ext::IdentExt,
     parse::{Parse, ParseStream},
     parse_macro_input,
     punctuated::Punctuated,
@@ -18,12 +19,16 @@ use syn::{
 /// # Arguments
 /// * `level` - The log level to use. Defaults to info.
 /// * `name` - Sets the name of the span. Defaults to the function name.
-/// * `skip` - A list of arguments to skip logging.
+/// * `skip` - A list of arguments to skip logging. `self` is never logged, but may be listed.
+/// * `skip_all` - Skips logging all arguments.
 ///
 /// # Example
 /// ```rust,ignore
 /// #[instrument(level = "debug", skip(y))]
 /// fn my_fn(x: u32, y: u32) { /* ... */ }
+///
+/// #[instrument(skip_all)]
+/// fn my_other_fn(x: u32, y: u32) { /* ... */ }
 /// ```
 #[proc_macro_attribute]
 pub fn instrument(args: TokenStream, item: TokenStream) -> TokenStream {
@@ -36,6 +41,7 @@ pub fn instrument(args: TokenStream, item: TokenStream) -> TokenStream {
     let mut level = "info".to_string();
     let mut name = fn_name_str.clone();
     let mut skip = Vec::new();
+    let mut skip_all = false;
 
     // Parse attributes
     for meta in args_parsed {
@@ -60,14 +66,23 @@ pub fn instrument(args: TokenStream, item: TokenStream) -> TokenStream {
             Meta::List(list) => {
                 if list.path.is_ident("skip") {
                     let nested_ids = list
-                        .parse_args_with(Punctuated::<Ident, Token![,]>::parse_terminated)
+                        .parse_args_with(|input: ParseStream| {
+                            Punctuated::<Ident, Token![,]>::parse_terminated_with(
+                                input,
+                                Ident::parse_any,
+                            )
+                        })
                         .unwrap_or_default();
                     for id in nested_ids {
                         skip.push(id.to_string());
                     }
                 }
             }
-            _ => {}
+            Meta::Path(path) => {
+                if path.is_ident("skip_all") {
+                    skip_all = true;
+                }
+            }
         }
     }
 
@@ -86,7 +101,7 @@ pub fn instrument(args: TokenStream, item: TokenStream) -> TokenStream {
         if let FnArg::Typed(pat_type) = input {
             if let Pat::Ident(pat_ident) = &*pat_type.pat {
                 let arg_name = pat_ident.ident.to_string();
-                if !skip.contains(&arg_name) {
+                if !skip_all && !skip.contains(&arg_name) {
                     if first {
                         fmt_str.push('(');
                         first = false;
