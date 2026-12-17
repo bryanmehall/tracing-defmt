@@ -78,7 +78,7 @@ async fn send_telemetry_to_cloud() {
 - **TraceId Entropy**: You can optionally call `tracing_defmt::context::init(seed)` with a hardware-specific random seed (e.g., from a TRNG or Flash UID) on boot. This seeds the upper 8 bytes of the generated W3C Trace IDs, ensuring global uniqueness and preventing trace collisions across device reboots in your cloud backend.
 - **ISR Pollution Prevention**: The `cortex-m` Cargo feature forces a read of  the ARM `IPSR` register. If a hardware interrupt fires and logs an event, it will cleanly bypass the active application task's Trace Context, preventing lower-level hardware events from falsely polluting higher-level spans.
 - **Macros**: `trace!`, `debug!`, `info!`, `warn!`, `error!` map directly to their `defmt` counterparts.
-- **Attributes**: `#[instrument]` is supported. Arguments must implement `defmt::Format`.
+- **Attributes**: `#[instrument]` is supported. Arguments must implement `defmt::Format`, unless they are skipped with `skip(...)` or `skip_all`.
 - **Fields**:
     - `tracing::field::display(x)` is supported via a wrapper that uses `defmt::Display2Format`.
     - `tracing::field::debug(x)` is supported via a wrapper that uses `defmt::Debug2Format`.

@@ -29,6 +29,28 @@ fn test_instrument() {
     instrumented_fn(123);
 }
 
+/// Doesn't implement `defmt::Format`, so these only compile if its arguments are skipped. They log
+/// at the error level, which is enabled without `DEFMT_LOG`, so their arguments are type-checked.
+struct NoFormat;
+
+impl NoFormat {
+    #[tracing::instrument(level = "error", skip(self, other))]
+    fn instrumented_method_skipping_self(&self, other: NoFormat, x: u32) {}
+
+    #[tracing::instrument(level = "error", skip_all)]
+    fn instrumented_method_skipping_all(&self, other: NoFormat) {}
+}
+
+#[tracing::instrument(level = "error", skip_all)]
+fn instrumented_fn_skipping_all(value: NoFormat, x: u32) {}
+
+#[test]
+fn test_instrument_skip() {
+    NoFormat.instrumented_method_skipping_self(NoFormat, 123);
+    NoFormat.instrumented_method_skipping_all(NoFormat);
+    instrumented_fn_skipping_all(NoFormat, 123);
+}
+
 #[test]
 fn test_spans() {
     // Spans are currently dummy implementations, but should compile
