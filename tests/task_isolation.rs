@@ -97,6 +97,46 @@ fn isolated_task_does_not_inherit_executor_context() {
 }
 
 #[test]
+fn unwinding_restores_the_poll_callers_context() {
+    let _serial = SERIAL.lock().unwrap();
+    let parent = TraceContext::new_root();
+    let caller = TraceContext::new_root();
+    let _caller = EnterGuard::new(caller);
+    let mut task = Box::pin(
+        async {
+            let _nested = EnterGuard::new(parent.child());
+            panic!("test panic");
+        }
+        .instrument(parent),
+    );
+    let waker = Waker::from(Arc::new(Noop));
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        task.as_mut().poll(&mut Context::from_waker(&waker))
+    }));
+    assert!(result.is_err());
+    assert_eq!(get_active(), Some(caller));
+    drop(task);
+    assert_eq!(get_active(), Some(caller));
+}
+
+#[cfg(feature = "std")]
+#[test]
+fn native_threads_do_not_share_ambient_context() {
+    let _serial = SERIAL.lock().unwrap();
+    let parent = TraceContext::new_root();
+    let _parent = EnterGuard::new(parent);
+    std::thread::spawn(|| {
+        assert_eq!(get_active(), None);
+        let local = TraceContext::new_root();
+        let _local = EnterGuard::new(local);
+        assert_eq!(get_active(), Some(local));
+    })
+    .join()
+    .unwrap();
+    assert_eq!(get_active(), Some(parent));
+}
+
+#[test]
 fn allocation_restart_probe() {
     let Ok(seed) = std::env::var("TRACE_TEST_BOOT_NONCE") else {
         return;
