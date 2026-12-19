@@ -16,4 +16,4 @@ jobs:
           nix_path: nixpkgs=channel:nixos-unstable
 
       - name: Run tests with Nix
-        run: nix-shell --run "cargo test"
+        run: nix-shell --run "DEFMT_LOG=info cargo test --locked --workspace --all-features"

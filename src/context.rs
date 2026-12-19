@@ -14,19 +14,42 @@ pub struct TraceContext {
     pub trace_flags: u8,
 }
 
-// A zero-allocation global registry. 
+// A zero-allocation global registry.
 // Cell allows mutability inside the Mutex without &mut references.
+#[cfg(not(feature = "std"))]
 static ACTIVE_CONTEXT: Mutex<Cell<Option<TraceContext>>> = Mutex::new(Cell::new(None));
+#[cfg(feature = "std")]
+std::thread_local! {
+    static ACTIVE_CONTEXT: Cell<Option<TraceContext>> = const { Cell::new(None) };
+}
 static NEXT_TRACE_ID: Mutex<Cell<u64>> = Mutex::new(Cell::new(1));
 static NEXT_SPAN_ID: Mutex<Cell<u64>> = Mutex::new(Cell::new(1));
 static SEED: Mutex<Cell<u64>> = Mutex::new(Cell::new(0));
 
-/// Initialize the TraceId counter with a hardware-specific random seed.
-/// This prevents TraceId collisions across reboots.
+/// Initialize once, before creating spans, with a fresh hardware-random boot
+/// nonce. Both trace and span allocation depend on it, including children of
+/// a trace restored from a previous boot. Uniqueness between boots is
+/// probabilistic, not a persistent allocation guarantee.
 pub fn init(seed: u64) {
     critical_section::with(|cs| {
-        SEED.borrow(cs).set(seed);
+        SEED.borrow(cs).set(seed.max(1));
+        NEXT_TRACE_ID.borrow(cs).set(1);
+        NEXT_SPAN_ID.borrow(cs).set(seed.max(1));
     });
+}
+
+/// The boot nonce used to identify this monotonic-clock epoch.
+pub fn boot_id() -> u64 {
+    critical_section::with(|cs| SEED.borrow(cs).get())
+}
+
+fn next_span_id() -> [u8; 8] {
+    critical_section::with(|cs| {
+        let cell = NEXT_SPAN_ID.borrow(cs);
+        let value = cell.get().max(1);
+        cell.set(value.wrapping_add(1).max(1));
+        value.to_be_bytes()
+    })
 }
 
 impl TraceContext {
@@ -44,32 +67,18 @@ impl TraceContext {
         trace_id[..8].copy_from_slice(&seed.to_be_bytes());
         trace_id[8..].copy_from_slice(&trace_id_half.to_be_bytes());
 
-        let span_id_val = critical_section::with(|cs| {
-            let cell = NEXT_SPAN_ID.borrow(cs);
-            let val = cell.get();
-            cell.set(val.wrapping_add(1));
-            val
-        });
-
         Self {
             trace_id,
-            span_id: span_id_val.to_be_bytes(),
+            span_id: next_span_id(),
             parent_span_id: [0; 8],
             trace_flags: 1,
         }
     }
 
     pub fn child(&self) -> Self {
-        let span_id_val = critical_section::with(|cs| {
-            let cell = NEXT_SPAN_ID.borrow(cs);
-            let val = cell.get();
-            cell.set(val.wrapping_add(1));
-            val
-        });
-
         Self {
             trace_id: self.trace_id,
-            span_id: span_id_val.to_be_bytes(),
+            span_id: next_span_id(),
             parent_span_id: self.span_id,
             trace_flags: self.trace_flags,
         }
@@ -100,12 +109,15 @@ impl TraceContext {
     }
 }
 
-#[cfg(feature = "cortex-m")]
+#[cfg(all(feature = "cortex-m", target_arch = "arm"))]
 fn is_in_isr() -> bool {
-    cortex_m::register::ipsr::read() != 0
+    !matches!(
+        cortex_m::peripheral::SCB::vect_active(),
+        cortex_m::peripheral::scb::VectActive::ThreadMode
+    )
 }
 
-#[cfg(not(feature = "cortex-m"))]
+#[cfg(not(all(feature = "cortex-m", target_arch = "arm")))]
 fn is_in_isr() -> bool {
     false
 }
@@ -115,16 +127,25 @@ pub fn get_active() -> Option<TraceContext> {
     if is_in_isr() {
         return None;
     }
-    critical_section::with(|cs| ACTIVE_CONTEXT.borrow(cs).get())
+    #[cfg(feature = "std")]
+    {
+        ACTIVE_CONTEXT.with(Cell::get)
+    }
+    #[cfg(not(feature = "std"))]
+    {
+        critical_section::with(|cs| ACTIVE_CONTEXT.borrow(cs).get())
+    }
 }
 /// Sets the currently active TraceContext, returning the previous one.
 pub(crate) fn set_active(ctx: Option<TraceContext>) -> Option<TraceContext> {
-    critical_section::with(|cs| {
-        let cell = ACTIVE_CONTEXT.borrow(cs);
-        let prev = cell.get();
-        cell.set(ctx);
-        prev
-    })
+    #[cfg(feature = "std")]
+    {
+        ACTIVE_CONTEXT.with(|cell| cell.replace(ctx))
+    }
+    #[cfg(not(feature = "std"))]
+    {
+        critical_section::with(|cs| ACTIVE_CONTEXT.borrow(cs).replace(ctx))
+    }
 }
 
 pin_project! {
@@ -132,14 +153,14 @@ pin_project! {
     pub struct Instrumented<T> {
         #[pin]
         pub inner: core::mem::ManuallyDrop<T>,
-        pub span_context: TraceContext,
+        pub span_context: Option<TraceContext>,
     }
 
     impl<T> PinnedDrop for Instrumented<T> {
         fn drop(this: Pin<&mut Self>) {
             let this = this.project();
             // Enter the context before dropping the inner future
-            let _enter = EnterGuard::new(*this.span_context);
+            let _enter = EnterGuard::replace(*this.span_context);
             // SAFETY: ManuallyDrop::drop is safe since PinnedDrop is called exactly once.
             unsafe {
                 core::mem::ManuallyDrop::drop(this.inner.get_unchecked_mut());
@@ -154,18 +175,26 @@ impl<T: Future> Future for Instrumented<T> {
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.project();
 
-        // 1. Swap IN: Disable interrupts for ~160ns to swap the context.
-        let previous = set_active(Some(*this.span_context));
-
-        // 2. POLL: Execute the actual user code.
-        // Interrupts are ENABLED here. If an interrupt fires, it won't be blocked.
+        // Preserve nested guards suspended across await, while restoring the
+        // caller on Pending, Ready, and unwinding. Never hold a critical section
+        // while polling user code.
+        let previous = set_active(*this.span_context);
+        struct Restore<'a> {
+            saved: &'a mut Option<TraceContext>,
+            previous: Option<TraceContext>,
+        }
+        impl Drop for Restore<'_> {
+            fn drop(&mut self) {
+                *self.saved = set_active(self.previous);
+            }
+        }
+        let _restore = Restore {
+            saved: this.span_context,
+            previous,
+        };
+        // SAFETY: pin projection retains the inner future's address.
         let inner = unsafe { this.inner.map_unchecked_mut(|v| &mut **v) };
-        let result = inner.poll(cx);
-
-        // 3. Swap OUT: Restore the context to whatever it was before this `.poll()`
-        set_active(previous);
-
-        result
+        inner.poll(cx)
     }
 }
 
@@ -173,6 +202,12 @@ impl<T: Future> Future for Instrumented<T> {
 pub trait Instrument: Sized {
     /// Instruments this type with the provided `TraceContext`.
     fn instrument(self, span_context: TraceContext) -> Instrumented<Self> {
+        self.with_context(Some(span_context))
+    }
+
+    /// Isolate a task with `None`, or propagate an explicit parent. Context
+    /// changes inside the future survive its yields but never escape a poll.
+    fn with_context(self, span_context: Option<TraceContext>) -> Instrumented<Self> {
         Instrumented {
             inner: core::mem::ManuallyDrop::new(self),
             span_context,
@@ -190,8 +225,13 @@ pub struct EnterGuard {
 impl EnterGuard {
     /// Enters a new trace context, saving the previous one.
     pub fn new(new_context: TraceContext) -> Self {
-        let previous = set_active(Some(new_context));
-        Self { previous }
+        Self::replace(Some(new_context))
+    }
+
+    fn replace(context: Option<TraceContext>) -> Self {
+        Self {
+            previous: set_active(context),
+        }
     }
 }
 

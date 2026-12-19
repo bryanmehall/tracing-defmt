@@ -1,91 +1,125 @@
 # tracing-defmt
 
-![CI](https://github.com/bryanmehall/tracing-defmt/actions/workflows/ci.yml/badge.svg)
+A `no_std` tracing facade for `defmt`, with a canonical ELF-based host decoder.
+Firmware owns span names, identities, boundaries and monotonic event time.
+The decoder preserves them in the standard OpenTelemetry SDK rather than
+creating replacement span IDs or using receipt-time operation durations.
 
-A syntax-compatible version of [tracing](https://github.com/tokio-rs/tracing) that outputs to [defmt](https://github.com/knurling-rs/defmt), for no_std environments. `tracing-defmt` includes support for OpenTelemetry context propagation.
+## Firmware
 
+Initialize once before creating spans with a fresh hardware-random boot nonce:
 
-## Usage
-
-You can import the crate as `tracing` to minimize code changes across shared host/device libraries.
-
-```rust
-use tracing_defmt as tracing;
-
-fn main() {
-    let x = 42;
-    tracing::info!("Hello world! x={}", x);
-    tracing::warn!("Something might be wrong...");
-}
+```rust,ignore
+tracing_defmt::context::init(boot_nonce);
+defmt::timestamp!("mono_us={=u64}", diagnostic_monotonic_microseconds());
 ```
 
-### Async Task Concurrency (`#[instrument]`)
+Both trace IDs and span allocation depend on this nonce. Children of a restored
+trace retain its trace ID but do not restart span numbering at one on each boot.
+Cross-boot uniqueness depends on fresh randomness; this is not a persistent
+allocator or a cryptographic identity. Zero span IDs are never allocated.
+`context::boot_id()` identifies the monotonic-clock epoch.
 
-The `#[instrument]` attribute is fully supported for both synchronous and `async` functions.
+Set `DEFMT_LOG=info` when compiling INFO instrumentation, including tests of its
+wire output. Ordinary severity filtering still applies; filtered or lost span
+boundaries cannot be recovered as complete operations.
 
-When using an async executor like Embassy, `tracing-defmt` tracks OpenTelemetry contexts  across `await` yields. 
+### Async execution
 
-```rust
-use tracing_defmt as tracing;
+A bare `.enter()` guard is not task-local. Every independently polled executor
+task must isolate its ambient context. Place `isolate` **before** the executor
+attribute so it wraps the async body, not the generated spawn-token function:
 
-#[tracing::instrument]
-async fn my_task(sensor_id: u8) {
-    // This defmt log automatically carries the W3C OpenTelemetry Trace ID!
-    tracing::debug!("Inside my_task, reading sensor");
-    
-    // If Embassy pauses this task and polls another one, the active Trace Context 
-    // is instantly swapped. Concurrency logs will never be jumbled on the host.
-    Timer::after_secs(1).await;
-}
-```
-
-### Manual Spans
-
-You can also use manual `span!` RAII guards exactly like the host `tracing` crate:
-
-```rust
-use tracing_defmt as tracing;
-use tracing_defmt::Level;
-
-let span = tracing::span!(Level::INFO, "task span");
-let _enter = span.enter();
-tracing::info!("info event inside task span");
-```
-
-### OpenTelemetry Interoperability
-
-`tracing-defmt` natively generates and manages standard W3C 16-byte Trace IDs and 8-byte Span IDs on the microcontroller, to directly interface with external APIs and cloud services. 
-
-```rust
-use tracing_defmt as tracing;
-
-#[tracing::instrument]
-async fn send_telemetry_to_cloud() {
-    // 1. Get the current automatically generated OpenTelemetry Context
-    if let Some(ctx) = tracing_defmt::context::get_active() {
-        // 2. Format it into a standard W3C header
-        let traceparent = format!("00-{}-{}-01", hex::encode(ctx.trace_id), hex::encode(ctx.span_id));
-        
-        // 3. Send it to your cloud service! Your cloud traces will now seamlessly link 
-        // back to the deep `defmt` execution logs of your microcontroller.
-        // http_client.set_header("traceparent", traceparent);
+```rust,ignore
+#[tracing_defmt::isolate]
+#[embassy_executor::task]
+async fn worker() {
+    loop {
+        let _operation = tracing_defmt::info_span!("device.report").enter();
+        send_report().await;
     }
 }
 ```
 
-## Features & Limitations
+Isolation does not create a lifetime-long task span. Each poll restores the
+caller's context, while nested guards suspended across await remain private to
+the task. Cancellation drops the inner future in its saved context. Explicit
+parents cross task/message boundaries via `TraceContext` and
+`context::Instrument::{instrument, with_context}`; `with_context(None)` creates
+an isolated future without an inherited parent. `#[instrument]` creates a named
+operation and closes it on normal return, early return, `?`, or cancellation.
 
-- **TraceId Entropy**: You can optionally call `tracing_defmt::context::init(seed)` with a hardware-specific random seed (e.g., from a TRNG or Flash UID) on boot. This seeds the upper 8 bytes of the generated W3C Trace IDs, ensuring global uniqueness and preventing trace collisions across device reboots in your cloud backend.
-- **ISR Pollution Prevention**: The `cortex-m` Cargo feature forces a read of  the ARM `IPSR` register. If a hardware interrupt fires and logs an event, it will cleanly bypass the active application task's Trace Context, preventing lower-level hardware events from falsely polluting higher-level spans.
-- **Macros**: `trace!`, `debug!`, `info!`, `warn!`, `error!` map directly to their `defmt` counterparts.
-- **Attributes**: `#[instrument]` is supported. Arguments must implement `defmt::Format`.
-- **Fields**:
-    - `tracing::field::display(x)` is supported via a wrapper that uses `defmt::Display2Format`.
-    - `tracing::field::debug(x)` is supported via a wrapper that uses `defmt::Debug2Format`.
-- **Spans**: `span!` macros (`info_span!`, etc.) accurately manage a lock-free global registry of OpenTelemetry Trace Contexts. You can safely `.enter()` spans and the context propagates across standard `.await` execution boundaries flawlessly.
-- **Events**: `event!` macro maps to the corresponding log level macro.
+The `std` feature uses thread-local ambient context for native multithreaded
+hosts. Without `std`, the ambient registry supports one executor thread; it is
+not a multicore task-local runtime. Enable `cortex-m` on ARM to keep exception
+logs from inheriting interrupted thread context.
 
-## Decoding on the Host
+### Manual operations
 
-`tracing-defmt` injects W3C context directly into the binary stream, host decoders are completely stateless. 
-See `examples/host_trace_reconstructor.rs` for a complete example of how to parse these logs from stdin and route them directly into the standard `opentelemetry_sdk` for export to any OpenTelemetry compatible trace database.
+```rust,ignore
+let span = tracing_defmt::info_span!("state.restore");
+let _entered = span.enter();
+tracing_defmt::info!("restoring snapshot");
+```
+
+`Span::start()` instead returns a `StartedSpan` owner without changing ambient
+context. Dropping that owner emits its end. This supports explicitly bounded
+boot observations completed by another task, without holding a global guard
+for the image's entire lifetime. Reset does not run destructors: close
+pre-reset operations explicitly before flushing telemetry and requesting reset.
+
+Manual and attribute instrumentation use the same hexadecimal context format.
+Structured log fields are appended to message text; a flag such as
+`durable=true` does not create persistence or a commit barrier.
+
+## Host decoder
+
+`tracing-defmt-decoder` is the single reconstruction implementation. The
+`host_trace_reconstructor` example reads raw defmt bytes, the matching ELF and
+a transport clock anchor; it does not implement a second console-text parser.
+
+```rust,ignore
+let decoder = tracing_defmt_decoder::TraceDecoder::new(&elf)?;
+let mut stream = decoder.new_stream_with_attributes(
+    device_attributes,
+    tracing_defmt_decoder::ClockAnchor { monotonic_us, received_at },
+    opentelemetry::global::tracer("rpi-pico"),
+);
+stream.process(&bytes)?;
+```
+
+The producer timestamps every frame as `mono_us=<integer>`. The transport
+samples its monotonic clock just before sending its handshake; the receiver
+records UTC on receipt, before ELF loading or queued decoding. Relative device
+durations are preserved even when delivery is buffered. Absolute placement is
+**estimated**, not NTP synchronization: spans carry
+`telemetry.clock.utc_estimated=true` and `telemetry.clock.source=device_monotonic`.
+Keep the anchor when replaying records. A new boot requires a new clock epoch.
+
+Span IDs, parent IDs, trace IDs and operation names go directly to the SDK.
+Ordinary `device_log` tracing events remain available to consoles and assertion
+subscribers, including the original severity and source location. **Do not
+attach a second OTLP tracing layer to that target**: device export is already
+owned by the decoder's supplied tracer.
+
+Missing starts produce explicit zero-duration `telemetry.orphan_event`
+diagnostics linked to the missing span, not guessed operation names/durations.
+Missing exits close at the last observed device event with
+`telemetry.span.end_missing=true`, never at socket disconnect time. A stream
+retains at most 128 active spans; eviction and malformed-stream interruption
+are marked incomplete. This bounds decoder state, not transport durability.
+
+## Tests
+
+```sh
+DEFMT_LOG=info cargo test --workspace --all-features
+```
+
+`tests/task_isolation.rs` exercises real futures, nested guards, cancellation,
+executor isolation and span allocation in separate boot processes. Decoder
+unit tests exercise its production reconstruction path and in-memory SDK
+exporter: interleaving, delayed decoding, exact identities/timestamps, missing
+boundaries and finite capacity. The consuming firmware repository additionally
+runs actual encoder → captured bytes → producing ELF → decoder → SDK tests,
+plus simulator and physical-board gates. Neither a common trace ID nor a
+successful export establishes power-loss-safe logging or OTA confirmation.
