@@ -57,14 +57,12 @@ pub fn instrument(args: TokenStream, item: TokenStream) -> TokenStream {
                     }
                 }
             }
-            Meta::List(list) => {
-                if list.path.is_ident("skip") {
-                    let nested_ids = list
-                        .parse_args_with(Punctuated::<Ident, Token![,]>::parse_terminated)
-                        .unwrap_or_default();
-                    for id in nested_ids {
-                        skip.push(id.to_string());
-                    }
+            Meta::List(list) if list.path.is_ident("skip") => {
+                let nested_ids = list
+                    .parse_args_with(Punctuated::<Ident, Token![,]>::parse_terminated)
+                    .unwrap_or_default();
+                for id in nested_ids {
+                    skip.push(id.to_string());
                 }
             }
             _ => {}
@@ -142,16 +140,18 @@ pub fn instrument(args: TokenStream, item: TokenStream) -> TokenStream {
                 );
 
                 let __future = async move {
-                    let __result = { #block };
-                    let __exit_ctx = ::tracing_defmt::context::get_active().unwrap_or(__ctx);
-                    #macro_path!(
-                        #exit_fmt_str,
-                        __exit_ctx.trace_id_high(),
-                        __exit_ctx.trace_id_low(),
-                        __exit_ctx.span_id_u64(),
-                        __exit_ctx.parent_span_id_u64()
-                    );
-                    __result
+                    struct ExitGuard(::tracing_defmt::context::TraceContext);
+                    impl Drop for ExitGuard {
+                        fn drop(&mut self) {
+                            #macro_path!(
+                                #exit_fmt_str,
+                                self.0.trace_id_high(), self.0.trace_id_low(),
+                                self.0.span_id_u64(), self.0.parent_span_id_u64()
+                            );
+                        }
+                    }
+                    let _exit = ExitGuard(__ctx);
+                    #block
                 };
 
                 ::tracing_defmt::context::Instrument::instrument(__future, __ctx).await
@@ -200,6 +200,35 @@ pub fn instrument(args: TokenStream, item: TokenStream) -> TokenStream {
     };
 
     TokenStream::from(expanded)
+}
+
+/// Isolate an async executor task without creating a lifetime-long span.
+/// Task parents must be passed explicitly; nested guards survive yields only
+/// inside this task. Place before the executor's task attribute.
+#[proc_macro_attribute]
+pub fn isolate(args: TokenStream, item: TokenStream) -> TokenStream {
+    let function = parse_macro_input!(item as ItemFn);
+    if !args.is_empty() || function.sig.asyncness.is_none() {
+        return syn::Error::new_spanned(
+            &function.sig,
+            "isolate requires an async function and no arguments",
+        )
+        .to_compile_error()
+        .into();
+    }
+    let ItemFn {
+        attrs,
+        vis,
+        sig,
+        block,
+    } = function;
+    quote! {
+        #(#attrs)*
+        #vis #sig {
+            ::tracing_defmt::context::Instrument::with_context(async move #block, None).await
+        }
+    }
+    .into()
 }
 
 // =============================================================================

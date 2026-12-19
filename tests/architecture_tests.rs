@@ -57,13 +57,10 @@ fn test_interleaved_task_concurrency_solved() {
 // This test demonstrates the DISTRIBUTED CONTEXT problem.
 // The device must be able to emit a TraceId and SpanId.
 #[test]
-fn test_distributed_context_propagation_placeholder() {
-    let _logs = vec![
-        // Proposed approach 1 or 3: The log contains the trace context
-        "span_enter: my_app(ctx=00000000000000000000000000000001:0000000000000002)".to_string(),
-        "hello from the cloud connected app".to_string(),
-        "span_exit: my_app".to_string(),
-    ];
-    // To fix this, our new decoder must extract the `ctx` and ensure the OTel TraceId matches 00...01
-    // We will build this out once the exact Context extraction API is added to the Decoder.
+fn test_distributed_context_propagation() {
+    let parent = tracing_defmt::context::TraceContext::new_root();
+    let child = parent.child();
+    assert_eq!(child.trace_id, parent.trace_id);
+    assert_eq!(child.parent_span_id, parent.span_id);
+    assert_ne!(child.span_id, parent.span_id);
 }

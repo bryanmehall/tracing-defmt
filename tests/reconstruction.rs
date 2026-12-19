@@ -28,8 +28,7 @@ fn process_logs(logs: &[String]) -> Vec<(String, String)> {
                 let _parent_id = &payload[7..parent_space_idx];
                 let event_str = &payload[parent_space_idx + 1..];
 
-                if event_str.starts_with("span_enter: ") {
-                    let name = &event_str["span_enter: ".len()..];
+                if let Some(name) = event_str.strip_prefix("span_enter: ") {
                     active_spans.insert(span_id.to_string(), name.to_string());
                 } else if event_str.starts_with("span_exit: ") {
                     active_spans.remove(span_id);

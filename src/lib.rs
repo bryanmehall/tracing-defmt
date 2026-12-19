@@ -5,8 +5,11 @@
 //! This crate provides macros that mimic the `tracing` crate's API but expand to `defmt` macros.
 //! This allows using `defmt`'s efficient logging with code written for `tracing` (mostly).
 
+#[cfg(feature = "std")]
+extern crate std;
+
 pub use defmt;
-pub use tracing_defmt_macros::{debug, error, info, instrument, trace, warn};
+pub use tracing_defmt_macros::{debug, error, info, instrument, isolate, trace, warn};
 
 pub mod context;
 
@@ -118,7 +121,9 @@ impl Span {
         }
     }
 
-    pub fn enter(&self) -> Entered {
+    /// Begin an operation without changing the ambient context. Dropping the
+    /// returned owner ends it, including cancellation and early returns.
+    pub fn start(&self) -> StartedSpan {
         if let Some(ctx) = self.context {
             defmt::info!(
                 "ctx={:016x}{:016x}:{:016x} parent={:016x} span_enter: {=str}",
@@ -128,17 +133,20 @@ impl Span {
                 ctx.parent_span_id_u64(),
                 self.name
             );
-            Entered {
-                _guard: Some(crate::context::EnterGuard::new(ctx)),
-                context: Some(ctx),
-                name: self.name,
-            }
-        } else {
-            Entered {
-                _guard: None,
-                context: None,
-                name: self.name,
-            }
+        }
+        StartedSpan {
+            context: self.context,
+            name: self.name,
+        }
+    }
+
+    /// Across await, use an isolated task or an instrumented future: a bare
+    /// guard is not task-local.
+    pub fn enter(&self) -> Entered {
+        let started = self.start();
+        Entered {
+            _guard: self.context.map(crate::context::EnterGuard::new),
+            _started: started,
         }
     }
 
@@ -165,11 +173,16 @@ impl Span {
 
 pub struct Entered {
     _guard: Option<crate::context::EnterGuard>,
-    context: Option<crate::context::TraceContext>,
+    _started: StartedSpan,
+}
+
+/// Owns a started span without holding an ambient context guard.
+pub struct StartedSpan {
+    pub context: Option<crate::context::TraceContext>,
     name: &'static str,
 }
 
-impl Drop for Entered {
+impl Drop for StartedSpan {
     fn drop(&mut self) {
         if let Some(ctx) = self.context {
             defmt::info!(

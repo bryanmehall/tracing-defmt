@@ -9,9 +9,10 @@ repository = "https://github.com/bryanmehall/tracing-defmt"
 [dependencies]
 defmt-decoder = "1.0"
 tracing = "0.1"
-tracing-opentelemetry = "0.28"
 thiserror = "2.0"
-log = "0.4"
 opentelemetry = { version = "0.27", features = ["trace"] }
-hex = "0.4.3"
 defmt-parser = "1.0.0"
+chrono = { version = "0.4", default-features = false, features = ["std"] }
+
+[dev-dependencies]
+opentelemetry_sdk = { version = "0.27", features = ["testing"] }
